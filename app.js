@@ -300,38 +300,29 @@ function openChat(id) {
   els.input.focus();
   var ptt = document.querySelector(".ptt-wrap");
   if (ptt) ptt.style.display = isLiveId(id) ? "" : "none";
-  if (isLiveId(id) && typeof live !== "undefined" && !live._opening) {
-    var same = live.inRoom && (!chat.room || live.roomId === chat.room);
-    if (!same) {
-      var saved = typeof loadGate === "function" ? loadGate() : null;
-      var room = chat.room || (saved && saved.room) || "";
-      var pass = (saved && saved.room === room && saved.pass) || "";
-      if (room && pass && typeof startLive === "function") {
-        live._opening = true;
-        chat.status = "подключение к реле…";
-        els.convStatus.textContent = chat.status;
-        startLive(saved.nick || live.nick || "Гость", room, pass).finally(function () { live._opening = false; });
-      } else {
-        chat.status = "сначала войдите в комнату";
-        els.convStatus.textContent = chat.status;
-        var gate = document.getElementById("gate");
-        if (gate) gate.classList.remove("hidden");
-      }
-    }
-  }
+}
+
+function livePlain(raw) {
+  const s = String(raw || "");
+  if (s.charAt(0) !== "{") return s;
+  try {
+    const j = JSON.parse(s);
+    if (j && j.drop) return "";
+    if (j && typeof j.text === "string") return j.text;
+  } catch (e) {}
+  return s;
+}
+
+function dropLive(chat, text) {
+  const i = (chat.messages || []).map((m) => m.text).lastIndexOf(text);
+  if (i < 0) return;
+  chat.messages.splice(i, 1);
 }
 
 function renderMessages(chat) {
   els.messages.innerHTML = "";
   let lastDay = "";
   chat.messages.forEach((m) => {
-    if (m.welcome) {
-      const note = document.createElement("div");
-      note.className = "welcome-note";
-      note.textContent = m.text;
-      els.messages.appendChild(note);
-      return;
-    }
     const day = fmtDay(m.ts);
     if (day !== lastDay) {
       lastDay = day;
@@ -343,31 +334,32 @@ function renderMessages(chat) {
     const el = document.createElement("div");
     el.className = "msg " + (m.from === "me" ? "out" : "in");
     const ticks = m.from === "me" ? '<span class="ticks">✓✓</span>' : "";
-    const place = (typeof live !== "undefined" && live.places && m.author && live.places[m.author]) || "";
-    const who = (m.author || "") + (place && String(m.author).indexOf(place) < 0 ? " · " + place : "");
-    const author = who && chat.type === "group" ? `<div style="color:#6ec9cb;font-weight:600;font-size:13px;margin-bottom:2px">${who}</div>` : "";
+    const author = m.author && chat.type === "group" ? `<div style="color:#6ec9cb;font-weight:600;font-size:13px;margin-bottom:2px">${m.author}</div>` : "";
     el.innerHTML = `${author}<span class="text"></span><span class="meta">${fmtTime(m.ts)}${ticks}</span>`;
     el.querySelector(".text").textContent = m.text;
+    el.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      if (!confirm("Удалить это сообщение?")) return;
+      const idx = chat.messages.indexOf(m);
+      if (idx >= 0) chat.messages.splice(idx, 1);
+      saveState();
+      renderMessages(chat);
+      renderList(els.search.value);
+      if (live.enabled && isLiveId(chat.id) && live.ws && live.ws.readyState === 1 && live.inRoom) {
+        LiveCrypto.encrypt(JSON.stringify({ drop: m.text })).then((packet) => {
+          live.ws.send(JSON.stringify(NGP.frame("CIPHER", { room: live.roomId, nick: live.nick, ...packet })));
+        });
+      }
+    });
     if (m.voice) {
       const box = document.createElement("div");
       box.className = "voice-msg";
-      const player = document.createElement("audio");
-      player.controls = true;
-      player.preload = "auto";
-      player.src = m.voice;
-      player.style.width = "220px";
-      player.style.height = "36px";
-      box.appendChild(player);
+      const play = document.createElement("button");
+      play.type = "button";
+      play.textContent = "▶ голос";
+      play.addEventListener("click", () => new Audio(m.voice).play());
+      box.appendChild(play);
       el.querySelector(".text").after(box);
-    }
-    if (m.sms && m.text) {
-      const sms = document.createElement("a");
-      sms.href = "sms:?body=" + encodeURIComponent(m.text);
-      sms.textContent = "Открыть SMS";
-      sms.style.display = "inline-block";
-      sms.style.marginTop = "6px";
-      sms.style.color = "#7ec8ff";
-      el.querySelector(".text").after(sms);
     }
     if (m.image) {
       const img = document.createElement("img");
@@ -564,10 +556,6 @@ document.getElementById("drawer").addEventListener("click", (e) => {
     else alert("Комнаты:\n" + list.map(function (r) { return r.room + (r.nick ? " · " + r.nick : ""); }).join("\n") + "\n\nОни же в списке слева. Нажмите, чтобы войти снова.");
   }
   if (action === "new") newChat();
-  if (action === "update") {
-    if (window.RadarNative && RadarNative.updateApp) RadarNative.updateApp();
-    else location.href = "/Radar-1.0.11.apk";
-  }
   if (action === "theme") toggleTheme();
   if (action === "reset") resetDemo();
 });
@@ -593,12 +581,7 @@ function radarSocket(wsUrl) {
       get: function () { return fake._onopen; }
     });
     Object.defineProperty(fake, "onmessage", {
-      set: function (fn) {
-        fake._onmessage = fn;
-        var q = fake._queue || [];
-        fake._queue = [];
-        q.forEach(function (data) { fn({ data: data }); });
-      },
+      set: function (fn) { fake._onmessage = fn; },
       get: function () { return fake._onmessage; }
     });
     Object.defineProperty(fake, "onerror", {
@@ -613,10 +596,8 @@ function radarSocket(wsUrl) {
       fake.readyState = 1;
       if (fake._onopen) fake._onopen();
     };
-    fake._queue = [];
     window.__radarWsOnMessage = function (data) {
       if (fake._onmessage) fake._onmessage({ data: data });
-      else fake._queue.push(data);
     };
     window.__radarWsOnError = function (m) {
       if (fake._onerror) fake._onerror(new Error(m || "ws"));
@@ -673,12 +654,7 @@ function httpSocket(base) {
     get: function () { return fake._onopen; }
   });
   Object.defineProperty(fake, "onmessage", {
-    set: function (fn) {
-      fake._onmessage = fn;
-      var pending = fake._queue || [];
-      fake._queue = [];
-      pending.forEach(function (data) { fn({ data: data }); });
-    },
+    set: function (fn) { fake._onmessage = fn; },
     get: function () { return fake._onmessage; }
   });
   Object.defineProperty(fake, "onerror", {
@@ -687,12 +663,7 @@ function httpSocket(base) {
   });
   function emitOut(out) {
     (out || []).forEach(function (m) {
-      var data = typeof m === "string" ? m : JSON.stringify(m);
-      if (fake._onmessage) fake._onmessage({ data: data });
-      else {
-        fake._queue = fake._queue || [];
-        fake._queue.push(data);
-      }
+      if (fake._onmessage) fake._onmessage({ data: typeof m === "string" ? m : JSON.stringify(m) });
     });
   }
   function pump() {
@@ -764,35 +735,6 @@ function ensureLiveChat(roomId) {
   return chat;
 }
 
-async function detectPlace() {
-  let cached = "";
-  try { cached = localStorage.getItem("radar-place") || ""; } catch (e) {}
-  if (cached && live.joinBody) live.joinBody.place = cached;
-  const pos = await new Promise(function (resolve) {
-    if (!navigator.geolocation) return resolve(null);
-    navigator.geolocation.getCurrentPosition(resolve, function () { resolve(null); }, { enableHighAccuracy: false, timeout: 12000, maximumAge: 300000 });
-  });
-  if (!pos) return cached;
-  const lat = pos.coords.latitude;
-  const lon = pos.coords.longitude;
-  let place = "";
-  try {
-    const r = await fetch("https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=" + lat + "&longitude=" + lon + "&localityLanguage=ru");
-    const j = await r.json();
-    const city = j.city || j.locality || j.principalSubdivision || "";
-    const country = j.countryName || "";
-    place = [city, country].filter(Boolean).join(", ").slice(0, 48);
-  } catch (e) {}
-  if (!place) return cached;
-  try { localStorage.setItem("radar-place", place); } catch (e) {}
-  if (live.joinBody) live.joinBody.place = place;
-  live.place = place;
-  if (live.ws && live.ws.readyState === 1 && live.inRoom) {
-    live.ws.send(JSON.stringify(NGP.frame("PLACE", { place: place })));
-  }
-  return place;
-}
-
 async function startLive(nick, roomId, pass) {
   if (roomId === "smena") pass = "ntc-smena";
   await LiveCrypto.unlock(pass, roomId);
@@ -803,12 +745,9 @@ async function startLive(nick, roomId, pass) {
   const chat = ensureLiveChat(roomId);
   chat.name = (roomId === "smena") ? "Чат работников" : roomId;
   chat.status = "подключение к реле…";
-  if (els.convStatus) els.convStatus.textContent = chat.status;
   if (typeof renderList === "function") renderList();
   const commit = await NGP.commit(roomId, pass);
-  live.joinBody = { room: roomId, nick: nick, commit: commit, place: live.place || "" };
-  live.pass = pass;
-  detectPlace();
+  live.joinBody = { room: roomId, nick: nick, commit: commit };
   const here = (location.protocol === "http:" || location.protocol === "https:")
     ? ((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host)
     : "";
@@ -818,41 +757,24 @@ async function startLive(nick, roomId, pass) {
   if (here && !nativeOnly) {
     wsUrl = here + "/ws";
   } else if (window.RadarNative && RadarNative.wsOpen) {
-    const base = relay || "https://karavanmessage.ru";
+    const base = relay || "http://186.246.3.44";
     wsUrl = base.replace(/^http/, "ws") + (base.indexOf("/ws") >= 0 ? "" : "/ws");
   } else if (relay) {
     wsUrl = relay.replace(/^http/, "ws") + (relay.includes("/ws") ? "" : "/ws");
   } else {
     throw new Error("Нет адреса реле");
   }
-  const httpBase = (relay || "https://karavanmessage.ru").replace(/^ws/i, "http").replace(/\/ws\/?$/, "");
+  const httpBase = (relay || "http://186.246.3.44").replace(/\/ws\/?$/, "");
   let ws;
-  const nativeWs = window.RadarNative && typeof RadarNative.wsOpen === "function";
-  async function openHttp() {
-    chat.status = "канал HTTPS…";
+  const useHttp = window.RadarNative && typeof RadarNative.httpReq === "function";
+  if (useHttp) {
+    chat.status = "канал HTTP…";
     if (typeof renderList === "function") renderList();
     ws = httpSocket(httpBase);
     await new Promise(function (resolve, reject) {
       const t = setTimeout(function () { reject(new Error("http timeout")); }, 8000);
       ws.onopen = function () { clearTimeout(t); resolve(); };
     });
-  }
-  if (nativeWs) {
-    try {
-      ws = radarSocket(wsUrl);
-      await new Promise(function (resolve, reject) {
-        const t = setTimeout(function () {
-          try { ws.close(); } catch (e) {}
-          reject(new Error("ws timeout"));
-        }, 6000);
-        ws.onopen = function () { clearTimeout(t); resolve(); };
-        ws.onerror = function () { clearTimeout(t); reject(new Error("ws error")); };
-      });
-    } catch (e) {
-      await openHttp();
-    }
-  } else if (window.RadarNative && typeof RadarNative.httpReq === "function") {
-    await openHttp();
   } else {
     try {
       ws = radarSocket(wsUrl);
@@ -860,12 +782,18 @@ async function startLive(nick, roomId, pass) {
         const t = setTimeout(function () {
           try { ws.close(); } catch (e) {}
           reject(new Error("ws timeout"));
-        }, 6000);
+        }, 4000);
         ws.onopen = function () { clearTimeout(t); resolve(); };
         ws.onerror = function () { clearTimeout(t); reject(new Error("ws error")); };
       });
     } catch (e) {
-      await openHttp();
+      chat.status = "канал HTTP…";
+      if (typeof renderList === "function") renderList();
+      ws = httpSocket(httpBase);
+      await new Promise(function (resolve, reject) {
+        const t = setTimeout(function () { reject(new Error("http timeout")); }, 8000);
+        ws.onopen = function () { clearTimeout(t); resolve(); };
+      });
     }
   }
   live.ws = ws;
@@ -876,16 +804,14 @@ async function startLive(nick, roomId, pass) {
     }, 20000);
     live._relayOk = function () { clearTimeout(t); resolve(); };
     live._relayFail = function (e) { clearTimeout(t); reject(e || new Error("relay")); };
-    ws.onerror = function () {
-      if (typeof live._relayFail === "function") live._relayFail(new Error("ws error"));
-    };
+    ws.onerror = () => live._relayFail(new Error("ws error"));
   });
+  ws.send(JSON.stringify(NGP.frame("HELLO", { client: "nexgram-web/0.3", features: ["aes-gcm", "history"] })));
   ws.onmessage = async (ev) => {
     const msg = NGP.parse(ev.data);
     if (!msg) return;
     if (msg.t === "ERROR") {
       if (typeof PTT !== "undefined") PTT.handle(msg);
-      if (msg.body && msg.body.code === "PTT_BUSY") return;
       chat.status = "ошибка NGP: " + (msg.body && msg.body.code);
       if (isLiveId(state.activeId)) els.convStatus.textContent = chat.status;
       if (msg.body && msg.body.code === "BAD_COMMIT") {
@@ -903,7 +829,7 @@ async function startLive(nick, roomId, pass) {
       return;
     }
     if (msg.t === "WELCOME") {
-      ws.send(JSON.stringify(NGP.frame("JOIN", live.joinBody || { room: roomId, nick, commit })));
+      ws.send(JSON.stringify(NGP.frame("JOIN", { room: roomId, nick, commit })));
       return;
     }
     if (msg.t === "JOINED") {
@@ -911,7 +837,7 @@ async function startLive(nick, roomId, pass) {
       live._rejoining = false;
       chat.status = "NGP/1 · " + (msg.body.peers || 1);
       if (window.RadarLive) {
-        RadarLive.setOnline(msg.body.names || [], msg.body.where || []);
+        RadarLive.setOnline(msg.body.names || []);
         RadarLive.keep(true);
       }
       if (typeof live._relayOk === "function") {
@@ -922,8 +848,15 @@ async function startLive(nick, roomId, pass) {
       const seen = new Set((chat.messages || []).map((m) => String(m.ts) + ":" + (m.author || "")));
       for (const h of msg.body.history || []) {
         const b = h.body || h;
-        const text = await LiveCrypto.decrypt(b.iv, b.data);
-        if (!text) continue;
+        const text = livePlain(await LiveCrypto.decrypt(b.iv, b.data));
+        if (!text) {
+          const raw = await LiveCrypto.decrypt(b.iv, b.data);
+          try {
+            const j = JSON.parse(raw || "");
+            if (j && j.drop) dropLive(chat, j.drop);
+          } catch (e) {}
+          continue;
+        }
         const key = String(h.ts || "") + ":" + (b.nick || "");
         if (seen.has(key)) continue;
         seen.add(key);
@@ -940,25 +873,10 @@ async function startLive(nick, roomId, pass) {
       return;
     }
     if (msg.t === "PEERS") {
-      live.names = msg.body.names || [];
-      if (window.RadarLive) RadarLive.setOnline(msg.body.names || [], msg.body.where || []);
+      if (window.RadarLive) RadarLive.setOnline(msg.body.names || []);
       else {
         chat.status = "NGP/1 · " + msg.body.count;
         if (isLiveId(state.activeId)) els.convStatus.textContent = chat.status;
-      }
-      return;
-    }
-    if (msg.t === "CLEAR_MINE") {
-      const nick = msg.body && msg.body.nick;
-      if (nick) {
-        chat.messages = (chat.messages || []).filter(function (m) {
-          if (m.author && m.author === nick) return false;
-          if (nick === live.nick && m.from === "me") return false;
-          return true;
-        });
-        saveState();
-        if (isLiveId(state.activeId)) renderMessages(chat);
-        renderList(els.search.value);
       }
       return;
     }
@@ -966,7 +884,19 @@ async function startLive(nick, roomId, pass) {
     if (typeof RadarMedia !== "undefined" && RadarMedia.handle(msg)) return;
     if (msg.t === "CIPHER") {
       const b = msg.body || {};
-      const text = await LiveCrypto.decrypt(b.iv, b.data);
+      const raw = await LiveCrypto.decrypt(b.iv, b.data);
+      if (!raw) return;
+      try {
+        const j = JSON.parse(raw);
+        if (j && j.drop) {
+          dropLive(chat, j.drop);
+          saveState();
+          if (isLiveId(state.activeId)) renderMessages(chat);
+          renderList(els.search.value);
+          return;
+        }
+      } catch (e) {}
+      const text = livePlain(raw);
       if (!text) return;
       if (b.nick === live.nick && Math.abs(msg.ts - Date.now()) < 2000) return;
       chat.messages.push({
@@ -983,23 +913,11 @@ async function startLive(nick, roomId, pass) {
       renderList(els.search.value);
     }
   };
-  ws.onclose = function () {
-    if (live.ws && live.ws !== ws) return;
+  ws.onclose = () => {
     chat.status = "нет связи с реле";
-    if (isLiveId(state.activeId) && els.convStatus) els.convStatus.textContent = chat.status;
+    if (isLiveId(state.activeId)) els.convStatus.textContent = chat.status;
     if (typeof live._relayFail === "function") live._relayFail(new Error("closed"));
-    live.inRoom = false;
-    if (live.pass && live.roomId && !live._reconnecting) {
-      live._reconnecting = true;
-      setTimeout(function () {
-        live._reconnecting = false;
-        if (!live.inRoom && live.pass) {
-          startLive(live.nick, live.roomId, live.pass).catch(function () {});
-        }
-      }, 2000);
-    }
   };
-  ws.send(JSON.stringify(NGP.frame("HELLO", { client: "nexgram-web/0.3", features: ["aes-gcm", "history"] })));
   await joined;
 }
 
@@ -1020,22 +938,11 @@ sendMessage = function (text) {
     }
     LiveCrypto.encrypt(trimmed).then((packet) => {
       live.ws.send(JSON.stringify(NGP.frame("CIPHER", { room: live.roomId, nick: live.nick, ...packet })));
-      const alone = Array.isArray(live.names) && live.names.length < 2;
-      chat.messages.push({ id: Date.now(), from: "me", text: trimmed, ts: Date.now(), sms: alone ? 1 : 0 });
+      chat.messages.push({ id: Date.now(), from: "me", text: trimmed, ts: Date.now() });
       saveState();
       renderMessages(chat);
       renderList(els.search.value);
     });
-    return;
-  }
-  if (live.enabled && isLiveId(state.activeId)) {
-    const chat = ensureLiveChat(live.roomId);
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    chat.messages.push({ id: Date.now(), from: "me", text: trimmed, ts: Date.now(), sms: 1 });
-    saveState();
-    renderMessages(chat);
-    renderList(els.search.value);
     return;
   }
   _sendMessage(text);
@@ -1052,7 +959,6 @@ document.getElementById("gateJoin").addEventListener("click", async () => {
   try {
     await startLive(nick, room, pass);
     document.getElementById("gate").classList.add("hidden");
-    if (typeof openChat === "function" && typeof ensureLiveChat === "function") openChat(ensureLiveChat(room).id);
   } catch (e) {
     const m = (e && e.message) ? e.message : String(e);
     alert("Нет связи с реле или ошибка входа.\n" + m);
@@ -1060,24 +966,6 @@ document.getElementById("gateJoin").addEventListener("click", async () => {
 });
 document.getElementById("gateSkip").addEventListener("click", () => {
   document.getElementById("gate").classList.add("hidden");
-});
-
-document.getElementById("clearMine")?.addEventListener("click", () => {
-  const chat = state.chats.find((c) => c.id === state.activeId);
-  if (!chat) return;
-  if (!confirm("Удалить все ваши сообщения в этом чате?")) return;
-  const nick = live && live.nick;
-  chat.messages = (chat.messages || []).filter(function (m) {
-    if (m.from === "me") return false;
-    if (nick && m.author === nick) return false;
-    return true;
-  });
-  saveState();
-  renderMessages(chat);
-  renderList(els.search.value);
-  if (live && live.enabled && live.ws && live.ws.readyState === 1 && live.inRoom) {
-    live.ws.send(JSON.stringify(NGP.frame("CLEAR_MINE", { room: live.roomId, nick: nick })));
-  }
 });
 
 document.getElementById("routesBack")?.addEventListener("click", () => {
